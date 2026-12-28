@@ -618,12 +618,7 @@ func create_file_from_template(template : String, file_name : String, export_con
 	if file_name == "clipboard":
 		DisplayServer.clipboard_set("\n".join(processed_template.split("\n", false)))
 	else:
-		DirAccess.remove_absolute(file_name)
-		var out_file = FileAccess.open(file_name, FileAccess.WRITE)
-		if FileAccess.get_open_error() != OK:
-			print("Cannot write file '"+file_name+"' ("+str(FileAccess.get_open_error())+")")
-			return FileAccess.get_open_error()
-		out_file.store_string(processed_template)
+		return MMTexture.write_bytes(file_name, processed_template.to_utf8_buffer())
 	return OK
 
 func get_connections_and_parameters_context() -> Dictionary:
@@ -647,7 +642,15 @@ func get_connections_and_parameters_context() -> Dictionary:
 				context["$(param:"+p.name+".a)"] = str(value.a)
 	return context
 
-func export_material(prefix : String, profile : String, size : int = 0, command_line : bool = false) -> void:
+func export_material(prefix : String, profile : String, size : int = 0, command_line : bool = false, admitted : bool = false) -> Error:
+	if not admitted and not mm_renderer.begin_export():
+		return ERR_BUSY
+	var status := await _export_material(prefix, profile, size, command_line)
+	if not admitted:
+		mm_renderer.end_export()
+	return status
+
+func _export_material(prefix : String, profile : String, size : int, command_line : bool) -> Error:
 	reset_uids()
 	if size == 0:
 		size = get_image_size()
@@ -661,7 +664,10 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 	export_context["$(path_separator)"] = "/"
 	var exported_files : Array = []
 	var overwrite_files : Array = []
-	var export_profile = get_export(profile)
+	var export_profile := get_export(profile)
+	if not export_profile.has("files"):
+		push_error("Unknown export target: " + profile)
+		return ERR_INVALID_PARAMETER
 	if export_profile.has("custom"):
 		export_context["@mm_custom_script"] = export_profile.custom
 	for f in export_profile.files:
@@ -670,9 +676,13 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 			var expr = Expression.new()
 			var error = expr.parse(condition, [])
 			if error != OK:
-				print("Error in expression: "+expr.get_error_text())
-				continue
-			if !expr.execute():
+				push_error("Error in export condition: " + expr.get_error_text())
+				return error
+			var enabled = expr.execute()
+			if expr.has_execute_failed():
+				push_error("Error evaluating export condition: " + expr.get_error_text())
+				return ERR_INVALID_DATA
+			if not enabled:
 				continue
 		if f.has("prompt_overwrite") and f.prompt_overwrite:
 			var file_name = subst_string(f.file_name, export_context)
@@ -680,7 +690,10 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 				overwrite_files.push_back(f)
 				continue
 		exported_files.push_back(f)
-	if not command_line and not overwrite_files.is_empty():
+	if command_line and not overwrite_files.is_empty():
+		push_error("Cannot replace existing export file: " + subst_string(overwrite_files[0].file_name, export_context))
+		return ERR_ALREADY_EXISTS
+	if not overwrite_files.is_empty():
 		var dialog = load("res://material_maker/windows/accept_dialog/accept_dialog.tscn").instantiate()
 		dialog.dialog_text = "Overwrite existing files?"
 		for f in overwrite_files:
@@ -713,6 +726,7 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 				total_files += preview_texture_dependencies.size()
 	var processed_files = 0
 	var error_files = 0
+	var status : Error = OK
 	for f in exported_files:
 		#print("Exporting ", f)
 		var e: Error = OK
@@ -744,8 +758,8 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 					export_output_def = { type: expression, "type":type }
 					output_index = EXPORT_OUTPUT_DEF_INDEX
 				else:
-					# Error! Just ignore it
-					e = FAILED
+					status = ERR_INVALID_DATA
+					push_error("No output or expression for texture file: " + file_name)
 					processed_files += 1
 					error_files += 1
 					if progress_dialog:
@@ -754,7 +768,9 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 				var result : MMTexture = await render_output_to_texture(output_index, Vector2i(size, size))
 				e = await result.save_to_file(file_name)
 				if e != OK:
+					status = e
 					error_files += 1
+					push_error("Cannot write file '%s': %s" % [file_name, error_string(e)])
 				processed_files += 1
 				if progress_dialog:
 					progress_dialog.set_progress(float(processed_files)/float(total_files))
@@ -766,7 +782,9 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 				var file_name = subst_string(f.file_name, export_context)
 				e = create_file_from_template(f.template, file_name, file_export_context)
 				if e != OK:
+					status = e
 					error_files += 1
+					push_error("Cannot write file '%s': %s" % [file_name, error_string(e)])
 				processed_files += 1
 				if progress_dialog:
 					progress_dialog.set_progress(float(processed_files)/float(total_files))
@@ -784,17 +802,11 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 				for t in preview_texture_dependencies.keys():
 					var file_name = subst_string(f.file_name, export_context)
 					file_name = file_name.replace("$(buffer_index)", str(index))
-					var texture : Texture2D = await preview_texture_dependencies[t].get_texture()
-					var image : Image = texture.get_image()
-					if image:
-						image.convert(Image.FORMAT_RGBA8)
-						e = image.save_png(file_name)
-						if e != OK:
-							error_files += 1
-					else:
-						print("No image for texture file ", file_name)
-						print(preview_texture_dependencies[t])
+					e = await preview_texture_dependencies[t].save_to_file(file_name)
+					if e != OK:
+						status = e
 						error_files += 1
+						push_error("Cannot write file '%s': %s" % [file_name, error_string(e)])
 					index += 1
 					processed_files += 1
 					if progress_dialog:
@@ -811,7 +823,9 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 					file_name = file_name.replace("$(buffer_index)", str(index))
 					e = create_file_from_template(f.template, file_name, file_export_context)
 					if e != OK:
+						status = e
 						error_files += 1
+						push_error("Cannot write file '%s': %s" % [file_name, error_string(e)])
 					index += 1
 					processed_files += 1
 					if progress_dialog:
@@ -822,16 +836,14 @@ func export_material(prefix : String, profile : String, size : int = 0, command_
 		dim_color_rect.queue_free()
 	if error_files == 0:
 		mm_globals.set_tip_text("Files succesfully exported as \"%s\"" % prefix, 5, 1)
-		return
-	if error_files >= total_files:
+	elif error_files >= total_files:
 		if command_line:
 			print("Could not export files to \"%s\"" % prefix.get_base_dir())
 		else:
 			mm_globals.main_window.accept_dialog("Could not export files to \"%s\"" % prefix.get_base_dir(), false, true)
-		return
-	if error_files < total_files:
+	else:
 		mm_globals.set_tip_text("%d errors encountered when exporting files" % error_files, 5, 1)
-		return
+	return status
 
 func _serialize_data(data: Dictionary) -> Dictionary:
 	data = super._serialize_data(data)

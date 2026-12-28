@@ -109,94 +109,202 @@ func release(renderer : Object) -> void:
 
 # rendering thread
 
-const render_in_separate_thread : bool = true
-var rendering_thread : Thread
-var rendering_mutex : Mutex
-var rendering_semaphore : Semaphore
-var rendering_callable : Callable
-var rendering_parameters : Array
-var rendering_return_value
-var rendering_thread_running : bool
-var rendering_thread_working : bool = false
+class RenderJob:
+	extends RefCounted
+	signal completed
+	var callback : Callable
+	var arguments : Array
+	var result : Variant
+
+signal device_initialized
+signal worker_idle
+signal worker_exited
+signal renderer_stopped
+signal exports_drained
+
 var rendering_device : RenderingDevice
 var rendering_device_user = null
+var _rendering_thread : Thread
+var _worker_mutex := Mutex.new()
+var _worker_wakeup := Semaphore.new()
+# The mutex protects only the mailbox. The worker never calls into a job with it held.
+var _pending_job : RenderJob
+var _retired_rids : Array[RID] = []
+var _accept_retirements := false
+var _worker_should_stop := false
+# Main-thread state.
+var _startup_result : Error = ERR_BUSY
+var _startup_pending := true
+var _accept_jobs := false
+var _job_active := false
+var _stopping := false
+var _accept_exports := true
+var _active_exports := 0
 
-func thread_loop():
+func initialize_rendering_thread() -> void:
+	_rendering_thread = Thread.new()
+	var status := _rendering_thread.start(_worker_loop, Thread.PRIORITY_HIGH)
+	if status != OK:
+		_rendering_thread = null
+		_startup_result = status
+		_startup_pending = false
+		device_initialized.emit()
+
+func _worker_loop() -> void:
+	var device := RenderingServer.create_local_rendering_device()
+	_finish_initialization.call_deferred(device)
+	if device == null:
+		return
+
 	while true:
-		rendering_semaphore.wait()
-		rendering_mutex.lock()
-		var running : bool = rendering_thread_running
-		if not running:
-			rendering_mutex.unlock()
-			break
-		var rv = rendering_callable.callv(rendering_parameters)
-		rendering_return_value = rv
-		rendering_thread_running = false
-		rendering_mutex.unlock()
+		_worker_wakeup.wait()
+		_worker_mutex.lock()
+		var job := _pending_job
+		_pending_job = null
+		var retired := _retired_rids
+		_retired_rids = []
+		var stopping := _worker_should_stop
+		_worker_mutex.unlock()
 
-func thread_run(c : Callable, p : Array = [], stop_thread = false):
-	if render_in_separate_thread:
-		if rendering_thread == null:
+		if job != null:
+			job.result = job.callback.callv(job.arguments)
+			# Dropping either reference can enqueue more retirements.
+			job.callback = Callable()
+			job.arguments = []
+		for rid in retired:
+			device.free_rid(rid)
+		if job != null:
+			_finish_job.call_deferred(job)
+		if stopping:
+			device.free()
+			worker_exited.emit.call_deferred()
 			return
-		while rendering_thread_working and is_inside_tree():
-			await get_tree().process_frame
-		rendering_thread_working = true
-		while not rendering_mutex.try_lock() and is_inside_tree():
-			await get_tree().process_frame
-		rendering_callable = c
-		rendering_parameters = p
-		rendering_thread_running = not stop_thread
-		rendering_mutex.unlock()
-		rendering_semaphore.post()
-		var running : bool = true
-		var rv
-		while running:
-			while not rendering_mutex.try_lock():
-				if is_inside_tree():
-					await get_tree().process_frame
-			running = rendering_thread_running
-			rv = rendering_return_value
-			rendering_mutex.unlock()
-		rendering_thread_working = false
-		await get_tree().process_frame
-		return rv
+
+func _finish_initialization(device : RenderingDevice) -> void:
+	if device == null:
+		_startup_result = ERR_CANT_CREATE
+		_rendering_thread.wait_to_finish()
+		_rendering_thread = null
 	else:
-		return await c.callv(p)
+		rendering_device = device
+		_worker_mutex.lock()
+		_accept_retirements = true
+		_worker_mutex.unlock()
+		_accept_jobs = true
+		_startup_result = OK
+	_startup_pending = false
+	device_initialized.emit()
 
-func create_rendering_device():
-	rendering_device = RenderingServer.create_local_rendering_device()
+func wait_for_rendering_device() -> Error:
+	if _startup_pending:
+		await device_initialized
+	return _startup_result
 
-func destroy_rendering_device():
-	pass
+func thread_run(callback : Callable, arguments : Array = []) -> Variant:
+	while _accept_jobs and _job_active:
+		await worker_idle
+	if not _accept_jobs:
+		return null
+	var job := RenderJob.new()
+	job.callback = callback
+	job.arguments = arguments
+	_job_active = true
+	_worker_mutex.lock()
+	_pending_job = job
+	_worker_mutex.unlock()
+	_worker_wakeup.post()
+	await job.completed
+	return job.result
 
-func initialize_rendering_thread():
-	if render_in_separate_thread:
-		rendering_thread = Thread.new()
-		rendering_mutex = Mutex.new()
-		rendering_semaphore = Semaphore.new()
-		rendering_thread.start(self.thread_loop, 2)
-		thread_run(self.create_rendering_device)
-	else:
-		create_rendering_device()
+func _finish_job(job : RenderJob) -> void:
+	_job_active = false
+	job.completed.emit()
+	worker_idle.emit()
 
-func stop_rendering_thread():
-	if render_in_separate_thread:
-		await thread_run(destroy_rendering_device, [])
-		await thread_run(destroy_rendering_device, [], true)
-		rendering_thread.wait_to_finish()
-		rendering_thread = null
+# Only the handle crosses the queue. PREDELETE must not suspend or retain its object.
+func retire_rid(rid : RID) -> void:
+	if not rid.is_valid():
+		return
+	_worker_mutex.lock()
+	if _accept_retirements:
+		var wake := _retired_rids.is_empty()
+		_retired_rids.append(rid)
+		if wake:
+			_worker_wakeup.post()
+	_worker_mutex.unlock()
+
+func begin_export() -> bool:
+	if not _accept_exports or not _accept_jobs:
+		return false
+	_active_exports += 1
+	return true
+
+func end_export() -> void:
+	_active_exports -= 1
+	if _active_exports == 0:
+		exports_drained.emit()
+
+func save_auto_export(texture : MMTexture, path : String) -> void:
+	if not begin_export():
+		return
+	var status := await texture.save_to_file(path)
+	if status != OK:
+		push_error("Cannot write file '%s': %s" % [path, error_string(status)])
+	end_export()
+
+func close_export_admission() -> void:
+	_accept_exports = false
+
+func reopen_export_admission() -> void:
+	if not _stopping and _accept_jobs:
+		_accept_exports = true
+
+func drain_exports() -> void:
+	while _active_exports != 0:
+		await exports_drained
+
+func stop_rendering_thread() -> void:
+	if _stopping:
+		await renderer_stopped
+		return
+	if _rendering_thread == null:
+		return
+	_stopping = true
+	close_export_admission()
+	await wait_for_rendering_device()
+	await drain_exports()
+	_accept_jobs = false
+	free_rendering_device.emit()
+	while _job_active:
+		await worker_idle
+	while rendering_device_user != null:
+		await free_rendering_device
+	if _rendering_thread != null:
+		rendering_device = null
+		_worker_mutex.lock()
+		_accept_retirements = false
+		_worker_should_stop = true
+		_worker_mutex.unlock()
+		_worker_wakeup.post()
+		await worker_exited
+		_rendering_thread.wait_to_finish()
+		_rendering_thread = null
+	_stopping = false
+	renderer_stopped.emit()
 
 func request_rendering_device(user) -> RenderingDevice:
-	while ! renderers_enabled or rendering_device_user != null:
-		await self.free_rendering_device
+	if (await wait_for_rendering_device()) != OK:
+		return null
+	while _accept_jobs and (not renderers_enabled or rendering_device_user != null):
+		await free_rendering_device
+	if not _accept_jobs:
+		return null
 	rendering_device_user = user
-	var scene_tree : SceneTree = get_tree()
-	if scene_tree:
-		await scene_tree.process_frame
 	return rendering_device
 
 func release_rendering_device(user) -> void:
 	if rendering_device_user != user:
-		print("Release rendering device with incorrect user. Please fix your code")
+		push_error("Release rendering device with incorrect user.")
+		return
 	rendering_device_user = null
 	free_rendering_device.emit()

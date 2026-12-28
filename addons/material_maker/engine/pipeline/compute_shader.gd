@@ -22,8 +22,6 @@ class OutputTexture:
 
 var output_textures : Array[OutputTexture]
 
-var shader : RID
-
 var render_time : int = 0
 
 
@@ -64,8 +62,7 @@ func set_shader_ext(string : String, output_textures_desc : Array[Dictionary] = 
 	replaces["@DECLARATIONS"] += get_output_parameters_declarations()+"\n"
 	
 	var rd : RenderingDevice = mm_renderer.rendering_device
-	shader = do_compile_shader(rd, { compute=string }, replaces)
-	return shader.is_valid()
+	return rd != null and replace_shader(do_compile_shader(rd, { compute=string }, replaces))
 
 func set_parameters_from_shadercode(shader_code : MMGenBase.ShaderCode, parameters_as_constants : bool = false):
 	for u in shader_code.uniforms:
@@ -116,7 +113,7 @@ func get_parameters() -> Dictionary:
 		rv[t] = input_textures[input_texture_indexes[t]].texture
 	return rv
 
-func render_loop(rd : RenderingDevice, size : Vector2i, chunk_height : int, uniform_set_0 : RID, uniform_set_1 : RID, uniform_set_2 : RID, uniform_set_4 : RID):
+func render_loop(rd : RenderingDevice, shader : RID, size : Vector2i, chunk_height : int, uniform_set_0 : RID, uniform_set_1 : RID, uniform_set_2 : RID, uniform_set_4 : RID) -> bool:
 	var y : int = 0
 	var loop_parameters_values : PackedByteArray = PackedByteArray()
 	loop_parameters_values.resize(4)
@@ -128,9 +125,16 @@ func render_loop(rd : RenderingDevice, size : Vector2i, chunk_height : int, unif
 		
 		# Create a compute pipeline
 		var pipeline : RID = rd.compute_pipeline_create(shader)
-		if ! pipeline.is_valid():
-			print("Cannot create pipeline")
+		if not pipeline.is_valid():
+			push_error("Cannot create compute pipeline.")
+			return false
 		rids.add(pipeline)
+		loop_parameters_values.encode_s32(0, y)
+		var uniform_set_3 := rd.uniform_set_create(create_buffers_uniform_list(rd, [loop_parameters_values], rids), shader, 3)
+		if not rd.uniform_set_is_valid(uniform_set_3):
+			push_error("Cannot create compute loop uniforms.")
+			rids.free_rids(rd)
+			return false
 		var compute_list := rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(compute_list, pipeline)
 		if uniform_set_0.is_valid():
@@ -140,13 +144,7 @@ func render_loop(rd : RenderingDevice, size : Vector2i, chunk_height : int, unif
 		if uniform_set_2.is_valid():
 			rd.compute_list_bind_uniform_set(compute_list, uniform_set_2, 2)
 		
-		loop_parameters_values.encode_s32(0, y)
-		var uniform_set_3 : RID = rd.uniform_set_create(create_buffers_uniform_list(rd, [loop_parameters_values], rids), shader, 3)
-		#rids.add(uniform_set_3)
-		if rd.uniform_set_is_valid(uniform_set_3):
-			rd.compute_list_bind_uniform_set(compute_list, uniform_set_3, 3)
-		else:
-			print("Incorrect uniform 3")
+		rd.compute_list_bind_uniform_set(compute_list, uniform_set_3, 3)
 		
 		if uniform_set_4.is_valid():
 			rd.compute_list_bind_uniform_set(compute_list, uniform_set_4, 4)
@@ -163,24 +161,23 @@ func render_loop(rd : RenderingDevice, size : Vector2i, chunk_height : int, unif
 		#print("End rendering %d-%d (%dms)" % [ y, y+h, render_time ])
 		
 		y += h
+	return true
 
 func render(texture : MMTexture, size : Vector2i, output_parameters_values = null) -> bool:
 	return await render_ext([texture], size, output_parameters_values)
 
 func in_thread_render_ext(textures : Array[MMTexture], size : Vector2i, output_parameters_values = null) -> bool:
 	var rd : RenderingDevice = mm_renderer.rendering_device
-	var rids : RIDs = RIDs.new()
 	var start_time = Time.get_ticks_msec()
 	set_parameter("elapsed_time", 0.001*float(start_time), true)
-	var status = render_2(rd, textures, output_parameters_values, size, rids)
-	rids.free_rids(rd)
+	var status := render_2(rd, current_shader(), textures, output_parameters_values, size)
 	render_time = Time.get_ticks_msec() - start_time
 	return status
 
 func render_ext(textures : Array[MMTexture], size : Vector2i, output_parameters_values = null) -> bool:
-	return await mm_renderer.thread_run(self.in_thread_render_ext, [textures, size, output_parameters_values])
+	return (await mm_renderer.thread_run(self.in_thread_render_ext, [textures, size, output_parameters_values])) == true
 
-func render_2(rd : RenderingDevice, textures : Array[MMTexture], output_parameters_values, size : Vector2i, rids : RIDs) -> bool:
+func render_2(rd : RenderingDevice, shader : RID, textures : Array[MMTexture], output_parameters_values, size : Vector2i) -> bool:
 	if not shader.is_valid():
 		push_warning("Rendering with invalid shader")
 		return false
@@ -196,11 +193,19 @@ func render_2(rd : RenderingDevice, textures : Array[MMTexture], output_paramete
 				output_textures_rids.append(texture_rid)
 				continue
 		#print("Creating texture for "+output_texture.name)
-		output_textures_rids.append(create_output_texture(rd, size, output_texture.type))
-	
-	var status : bool = do_render(rd, output_textures_rids, size, rids, output_parameters_values)
-	if ! status:
-		push_warning("Rendering failed")
+		var output := create_output_texture(rd, size, output_texture.type)
+		if not output.is_valid():
+			free_unadopted_outputs(rd, textures, output_textures_rids)
+			push_error("Cannot create output texture.")
+			return false
+		output_textures_rids.append(output)
+
+	var rids := RIDs.new()
+	var status := do_render(rd, shader, output_textures_rids, size, rids, output_parameters_values)
+	rids.free_rids(rd)
+	if not status:
+		free_unadopted_outputs(rd, textures, output_textures_rids)
+		push_error("Rendering failed.")
 		return false
 	
 	for i in range(textures.size()):
@@ -209,7 +214,12 @@ func render_2(rd : RenderingDevice, textures : Array[MMTexture], output_paramete
 	
 	return true
 
-func do_render(rd : RenderingDevice, output_textures_rids : Array[RID], size : Vector2i, rids : RIDs, output_parameters_values = null) -> bool:
+func free_unadopted_outputs(rd : RenderingDevice, textures : Array[MMTexture], outputs : Array[RID]) -> void:
+	for i in outputs.size():
+		if outputs[i] != textures[i].rid:
+			rd.free_rid(outputs[i])
+
+func do_render(rd : RenderingDevice, shader : RID, output_textures_rids : Array[RID], size : Vector2i, rids : RIDs, output_parameters_values = null) -> bool:
 	var outputs : PackedByteArray
 	
 	time("Create target textures uniforms")
@@ -225,6 +235,8 @@ func do_render(rd : RenderingDevice, output_textures_rids : Array[RID], size : V
 			output_texture_uniform.add_id(output_textures_rids[i])
 			uniform_array.append(output_texture_uniform)
 		uniform_set_0 = rd.uniform_set_create(uniform_array, shader, 0)
+		if not uniform_set_0.is_valid():
+			return false
 		rids.add(uniform_set_0)
 	
 	time("Create parameters uniforms")
@@ -237,7 +249,7 @@ func do_render(rd : RenderingDevice, output_textures_rids : Array[RID], size : V
 	
 	time("Create input_textures uniforms")
 	var uniform_set_2 : RID = get_texture_uniforms(rd, shader, rids)
-	if uniform_set_2.get_id() != 0 and not uniform_set_2.is_valid():
+	if not input_textures.is_empty() and not uniform_set_2.is_valid():
 		push_warning("Failed to create valid uniform for input_textures")
 		return false
 	
@@ -268,14 +280,20 @@ func do_render(rd : RenderingDevice, output_textures_rids : Array[RID], size : V
 		outputs_uniform.binding = 0
 		outputs_uniform.add_id(outputs_buffer)
 		uniform_set_4 = rd.uniform_set_create([outputs_uniform], shader, 4)
+		if not uniform_set_4.is_valid():
+			if outputs_buffer.is_valid():
+				rd.free_rid(outputs_buffer)
+			return false
 		rids.add(uniform_set_4)
+		rids.add(outputs_buffer)
 	
 	time("Render")
 	var max_viewport_size = mm_renderer.max_viewport_size
 	var chunk_count : int = max(1, size.x*size.y/(max_viewport_size*max_viewport_size))
 	var chunk_height : int = max(1, size.y/chunk_count)
 	
-	render_loop(rd, size, chunk_height, uniform_set_0, uniform_set_1, uniform_set_2, uniform_set_4)
+	if not render_loop(rd, shader, size, chunk_height, uniform_set_0, uniform_set_1, uniform_set_2, uniform_set_4):
+		return false
 	
 	if has_output_parameters:
 		for pn in output_parameters.keys():

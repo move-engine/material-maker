@@ -904,47 +904,57 @@ func get_material_node() -> MMGenMaterial:
 				return g
 	return null
 
-func export_material(export_prefix, profile) -> void:
-	var exports : Array[MMGenBase]
+func export_material(export_prefix : String, profile : String) -> Error:
+	if not mm_renderer.begin_export():
+		return ERR_BUSY
+	var status := await _export_material(export_prefix, profile)
+	mm_renderer.end_export()
+	return status
 
-	var material_node : MMGenMaterial = get_material_node()
+func _export_material(export_prefix : String, profile : String) -> Error:
+	if top_generator == null:
+		return ERR_UNCONFIGURED
+	var material_node := get_material_node()
 	if material_node != null:
-		await material_node.export_material(export_prefix, profile)
+		var status := await material_node.export_material(export_prefix, profile, 0, false, true)
+		if status != OK:
+			return status
 
+	var exports : Array[MMGenBase] = []
 	var stack : Array[MMGenBase] = [top_generator]
-	while stack.size():
+	while not stack.is_empty():
 		var node : MMGenBase = stack.pop_back()
-		if node.has_method("export_material"):
+		if node != material_node and node.has_method("export_material"):
 			exports.append(node)
-		stack.append_array(node.get_children())
+		MMGenBase.append_generator_children(stack, node)
+	if exports.is_empty():
+		return OK if material_node != null else ERR_UNCONFIGURED
 
 	# Show progress for additional exports (export nodes)
 	var dim_color_rect = ColorRect.new()
 	dim_color_rect.modulate = Color(0.05, 0.05, 0.05, 0.5)
 
-	var progress_dialog = null
-	var progress_dialog_scene = load(
-			"res://material_maker/windows/progress_window/progress_window.tscn")
-	if progress_dialog_scene != null:
-		progress_dialog = progress_dialog_scene.instantiate()
+	var progress_dialog = preload("res://material_maker/windows/progress_window/progress_window.tscn").instantiate()
 	mm_globals.main_window.add_child(dim_color_rect)
-	
-	await get_tree().process_frame
-	progress_dialog.set_text("Saving additional exports...")
 	get_tree().get_root().add_child(progress_dialog)
+	progress_dialog.set_text("Saving additional exports...")
 	progress_dialog.set_progress(0)
 
-	var export_count = 0.0
-	for g in exports:
-		await g.export_material(export_prefix, profile)
+	var export_count := 0.0
+	var status : Error = OK
+	for generator in exports:
+		if generator is MMGenMaterial:
+			status = await generator.export_material(export_prefix, profile, 0, false, true)
+		else:
+			status = await generator.export_material(export_prefix, profile)
+		if status != OK:
+			break
 		export_count += 1.0
-		progress_dialog.set_progress(export_count / len(exports))
+		progress_dialog.set_progress(export_count / exports.size())
 
-	if progress_dialog != null:
-		# Wait a little to allow progress bar to complete
-		await get_tree().create_timer(0.25).timeout
-		dim_color_rect.queue_free()
-		progress_dialog.queue_free()
+	dim_color_rect.queue_free()
+	progress_dialog.queue_free()
+	return status
 
 
 # Cut / copy / paste / duplicate

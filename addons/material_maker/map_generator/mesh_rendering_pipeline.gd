@@ -33,5 +33,7 @@ func draw_list_extra_setup(rd : RenderingDevice, draw_list : int, shader : RID, 
 	else:
 		index_count = 0
 		var index_buffer : RID = rd.index_buffer_create(indexes.size(), RenderingDevice.INDEX_BUFFER_FORMAT_UINT32, indexes.to_byte_array())
+		# After sync, freeing the buffer also frees its dependent index array.
+		rids.add(index_buffer, "index_buffer")
 		var index_array : RID = rd.index_array_create(index_buffer, 0, indexes.size())
 		rd.draw_list_bind_index_array(draw_list, index_array)

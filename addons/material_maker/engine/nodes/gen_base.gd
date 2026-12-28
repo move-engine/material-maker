@@ -554,6 +554,11 @@ func render(object: Object, output_index : int, size : int, preview : bool = fal
 	renderer = await renderer.render_shader(object, shader, size, output_type != "rgba")
 	return renderer
 
+static func append_generator_children(stack : Array[MMGenBase], generator : MMGenBase) -> void:
+	for child in generator.get_children():
+		if child is MMGenBase:
+			stack.append(child)
+
 func render_output_to_texture(output_index : int, size : Vector2i) -> MMTexture:
 	var context : MMGenContext = MMGenContext.new()
 	var source : ShaderCode = get_shader_code("uv", output_index, context)
@@ -573,8 +578,8 @@ func render_output_to_texture(output_index : int, size : Vector2i) -> MMTexture:
 	var compute_shader : MMComputeShader = MMComputeShader.new()
 	var shader_status : bool = await compute_shader.set_shader_from_shadercode(source, false)
 	var texture : MMTexture = MMTexture.new()
-	if shader_status:
-		var status = await compute_shader.render_ext([texture], size)
+	if not shader_status or not (await compute_shader.render_ext([texture], size)):
+		texture.set_error(ERR_CANT_CREATE)
 	return texture
 
 func render_output(output_index : int, size : Vector2i) -> Image:

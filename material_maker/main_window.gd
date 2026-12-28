@@ -437,6 +437,8 @@ func export_profile_config_key(profile : String) -> String:
 	return key
 
 func quick_export() -> void:
+	if quitting:
+		return
 	var project = get_current_project()
 	if project == null:
 		return
@@ -464,7 +466,7 @@ func quick_export() -> void:
 				exports.append(node)
 			else:
 				has_unconnected_exports = true
-		stack.append_array(node.get_children())
+		MMGenBase.append_generator_children(stack, node)
 
 	# No export nodes
 	if not exports.size():
@@ -485,15 +487,11 @@ func quick_export() -> void:
 		file_dialog.current_dir = mm_globals.config.get_value("path", "quick_export")
 
 	var files = await file_dialog.select_files()
-	if files.size() == 1:
-		export_prefix = files[0]
-	else:
+	if quitting or files.size() != 1 or not mm_renderer.begin_export():
 		return
+	export_prefix = files[0]
 
-	var progress_dialog = null
-	var progress_dialog_scene = load("res://material_maker/windows/progress_window/progress_window.tscn")
-	if progress_dialog_scene != null:
-		progress_dialog = progress_dialog_scene.instantiate()
+	var progress_dialog = preload("res://material_maker/windows/progress_window/progress_window.tscn").instantiate()
 	var dim_color_rect = ColorRect.new()
 	dim_color_rect.modulate = Color(0.05, 0.05, 0.05, 0.5)
 	add_child(dim_color_rect)
@@ -501,30 +499,42 @@ func quick_export() -> void:
 	progress_dialog.set_text("Quick Export")
 	progress_dialog.set_progress(0)
 
-	var export_count = 0.0
+	var export_count := 0.0
+	var status : Error = OK
 	for export_node in exports:
-		await export_node.export_material(
+		status = await export_node.export_material(
 				"%s/%s" % [export_prefix, project_file], "Quick Export")
+		if status != OK:
+			break
 		export_count += 1.0
-		progress_dialog.set_progress(export_count / len(exports))
+		progress_dialog.set_progress(export_count / exports.size())
 
-	if progress_dialog != null:
-		# Wait a little to allow progress bar to complete
-		await get_tree().create_timer(0.25).timeout
-		dim_color_rect.queue_free()
-		progress_dialog.queue_free()
-
-	mm_globals.config.set_value("path", "quick_export", export_prefix)
-	mm_globals.set_tip_text(
-			"Quick exported %s file(s) to %s" % [len(exports), export_prefix], 3, 1)
+	dim_color_rect.queue_free()
+	progress_dialog.queue_free()
+	if status == OK:
+		mm_globals.config.set_value("path", "quick_export", export_prefix)
+		mm_globals.set_tip_text(
+				"Quick exported %s file(s) to %s" % [len(exports), export_prefix], 3, 1)
+	else:
+		mm_globals.set_tip_text("Quick export failed: " + error_string(status), 5, 1)
+	mm_renderer.end_export()
 
 func export_material(file_path : String, profile : String) -> void:
+	if quitting:
+		return
 	var project = get_current_project()
 	if project == null:
 		return
 	mm_globals.config.set_value("path", export_profile_config_key(profile), file_path.get_base_dir())
 	var export_prefix = file_path.trim_suffix("."+file_path.get_extension())
-	project.export_material(export_prefix, profile)
+	if project is MMGraphEdit:
+		var status : Error = await project.export_material(export_prefix, profile)
+		if status != OK:
+			mm_globals.set_tip_text("Material export failed: " + error_string(status), 5, 1)
+			return
+	else:
+		# Paint delegates to the material node, which owns its asynchronous export.
+		project.export_material(export_prefix, profile)
 	mm_steam.unlock_achievement("ACH_MATERIALIZED")
 
 func export_again_is_disabled() -> bool:
@@ -915,9 +925,12 @@ func quit() -> void:
 		if result == "cancel":
 			quitting = false
 			return
+	mm_renderer.close_export_admission()
+	await mm_renderer.drain_exports()
 	if mm_globals.get_config("confirm_close_project"):
 		var result = await $VBoxContainer/Layout/FlexibleLayout/Main/Projects.check_save_tabs()
 		if !result:
+			mm_renderer.reopen_export_admission()
 			quitting = false
 			return
 	await mm_renderer.stop_rendering_thread()

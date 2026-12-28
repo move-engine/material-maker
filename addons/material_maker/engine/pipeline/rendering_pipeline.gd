@@ -2,9 +2,8 @@ class_name MMRenderingPipeline
 extends MMPipeline
 
 
-var shader : RID = RID()
-
 var index_count : int = 0
+var cull_mode : RenderingDevice.PolygonCullMode = RenderingDevice.POLYGON_CULL_BACK
 
 
 func create_framebuffer(rd : RenderingDevice, texture_rid : RID, depth_rid : RID = RID()) -> RID:
@@ -28,27 +27,34 @@ func draw_list_extra_setup(rd : RenderingDevice, draw_list : int, shader : RID, 
 func set_shader(vertex_source : String, fragment_source : String, replaces : Dictionary = {}) -> bool:
 	replaces["@DECLARATIONS"] = get_uniform_declarations()+"\n"+get_input_texture_declarations()
 	var rd : RenderingDevice = mm_renderer.rendering_device
-	shader = do_compile_shader(rd, { vertex=vertex_source, fragment=fragment_source }, replaces)
-	return shader.is_valid()
+	return rd != null and replace_shader(do_compile_shader(rd, { vertex=vertex_source, fragment=fragment_source }, replaces))
 
-func in_thread_render(size : Vector2i, texture_type : int, target_texture : MMTexture, with_depth : bool = false):
+func in_thread_render(size : Vector2i, texture_type : int, target_texture : MMTexture, with_depth : bool = false) -> bool:
 	var rd : RenderingDevice = mm_renderer.rendering_device
+	var shader := current_shader()
+	if not shader.is_valid():
+		return false
 	var rids : RIDs = RIDs.new()
 	
 	var target_texture_id : RID = create_output_texture(rd, size, texture_type, true)
+	if not target_texture_id.is_valid():
+		return false
 	var depth_texture_id : RID
 	if with_depth:
 		depth_texture_id = create_depth_texture(rd, size)
-		#rids.add(depth_texture_id, "depth texture")
-	else:
-		depth_texture_id = RID()
+		if not depth_texture_id.is_valid():
+			rd.free_rid(target_texture_id)
+			return false
 	var framebuffer : RID = create_framebuffer(rd, target_texture_id, depth_texture_id)
+	if not framebuffer.is_valid():
+		free_render_targets(rd, rids, target_texture_id, depth_texture_id)
+		return false
 	rids.add(framebuffer, "framebuffer")
 
 	var blend : RDPipelineColorBlendState = RDPipelineColorBlendState.new()
 	blend.attachments.push_back(RDPipelineColorBlendStateAttachment.new())
 	var rasterization_state = RDPipelineRasterizationState.new()
-	rasterization_state.cull_mode = RenderingDevice.POLYGON_CULL_BACK
+	rasterization_state.cull_mode = cull_mode
 	var depth_stencil_state = RDPipelineDepthStencilState.new()
 	depth_stencil_state.enable_depth_test = true
 	depth_stencil_state.depth_compare_operator = RenderingDevice.COMPARE_OP_LESS_OR_EQUAL
@@ -63,30 +69,27 @@ func in_thread_render(size : Vector2i, texture_type : int, target_texture : MMTe
 		depth_stencil_state,
 		blend
 	)
-	rids.add(pipeline, "pipeline")
 	if not rd.render_pipeline_is_valid(pipeline):
-		print("Invalid render pipeline")
-	
-	# pre dev6
-	#var draw_list : int = rd.draw_list_begin(framebuffer, RenderingDevice.INITIAL_ACTION_CLEAR, RenderingDevice.FINAL_ACTION_READ, RenderingDevice.INITIAL_ACTION_CLEAR, RenderingDevice.FINAL_ACTION_READ, clearColors)
-	# dev6
-	var clear_colors : PackedColorArray = PackedColorArray([Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0)])
-	var draw_flags : int = RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_IGNORE_COLOR_ALL |  RenderingDevice.DRAW_CLEAR_DEPTH | RenderingDevice.DRAW_IGNORE_DEPTH
-	var draw_list : int = rd.draw_list_begin(framebuffer, draw_flags, clear_colors, 1.0, 0)
-	
-	rd.draw_list_bind_render_pipeline(draw_list, pipeline)
+		free_render_targets(rd, rids, target_texture_id, depth_texture_id)
+		return false
+	rids.add(pipeline, "pipeline")
 	
 	var uniform_set_1 : RID = RID()
 	if parameter_values.size() > 0:
 		uniform_set_1 = get_parameter_uniforms(rd, shader, rids)
-		if ! uniform_set_1.is_valid():
-			print("Failed to create valid uniform for parameters")
+		if not uniform_set_1.is_valid():
+			free_render_targets(rd, rids, target_texture_id, depth_texture_id)
 			return false
-	
+
 	var uniform_set_2 : RID = get_texture_uniforms(rd, shader, rids)
-	if uniform_set_2.get_id() != 0 and not uniform_set_2.is_valid():
-		print("Failed to create valid uniform for input textures")
+	if not input_textures.is_empty() and not uniform_set_2.is_valid():
+		free_render_targets(rd, rids, target_texture_id, depth_texture_id)
 		return false
+
+	var clear_colors := PackedColorArray([Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0)])
+	var draw_flags : int = RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_IGNORE_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH | RenderingDevice.DRAW_IGNORE_DEPTH
+	var draw_list := rd.draw_list_begin(framebuffer, draw_flags, clear_colors, 1.0, 0)
+	rd.draw_list_bind_render_pipeline(draw_list, pipeline)
 	
 	if uniform_set_1.is_valid():
 		rd.draw_list_bind_uniform_set(draw_list, uniform_set_1, 1)
@@ -103,7 +106,15 @@ func in_thread_render(size : Vector2i, texture_type : int, target_texture : MMTe
 	var texture_type_struct : Dictionary = TEXTURE_TYPE[texture_type]
 	target_texture.set_texture_rid(target_texture_id, size, texture_type_struct.data_format, rd)
 	
-	rids.free_rids(rd)
+	free_render_targets(rd, rids, RID(), depth_texture_id)
+	return true
 
-func render(size : Vector2i, texture_type : int, target_texture : MMTexture, with_depth : bool = false):
-	return await mm_renderer.thread_run(self.in_thread_render, [size, texture_type, target_texture, with_depth])
+func free_render_targets(rd : RenderingDevice, rids : RIDs, color : RID, depth : RID) -> void:
+	rids.free_rids(rd)
+	if color.is_valid():
+		rd.free_rid(color)
+	if depth.is_valid():
+		rd.free_rid(depth)
+
+func render(size : Vector2i, texture_type : int, target_texture : MMTexture, with_depth : bool = false) -> bool:
+	return (await mm_renderer.thread_run(self.in_thread_render, [size, texture_type, target_texture, with_depth])) == true

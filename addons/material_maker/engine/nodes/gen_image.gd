@@ -58,34 +58,32 @@ func get_adjusted_uv(uv : String) -> String:
 
 func set_parameter(n : String, v) -> void:
 	super.set_parameter(n, v)
-	if n == "image" and FileAccess.file_exists(v):
-		filetime = get_filetime(v)
-		var image : Image = Image.new()
-		if v.get_extension() == "dds":
+	if n == "image":
+		load_image(v)
+
+func load_image(path : String) -> void:
+	filetime = get_filetime(path)
+	if path.is_empty():
+		texture.set_image(null)
+	else:
+		var image := Image.new()
+		var status : Error
+		if path.get_extension() == "dds":
 			# load_from_file does not work with dds, see godot issue #113063
-			image.load_dds_from_buffer(FileAccess.get_file_as_bytes(v))
+			status = image.load_dds_from_buffer(FileAccess.get_file_as_bytes(path))
 		else:
-			image = Image.load_from_file(v)
-		if image != null:
-			var image_texture : ImageTexture = ImageTexture.create_from_image(image)
-			texture.set_texture(image_texture)
-		mm_deps.dependency_update("o%d_tex" % get_instance_id(), texture)
+			status = image.load(path)
+		if status == OK:
+			texture.set_image(image)
+		else:
+			push_error("Cannot load image '%s': %s" % [path, error_string(status)])
+			texture.set_error(status)
+	mm_deps.dependency_update("o%d_tex" % get_instance_id(), texture)
 
 func _on_timeout() -> void:
-	var file_path : String = get_parameter("image")
-	var new_filetime : int = get_filetime(file_path)
-	if filetime != new_filetime:
-		filetime = new_filetime
-		var image : Image = Image.new()
-		if file_path.get_extension() == "dds":
-			image.load_dds_from_buffer(FileAccess.get_file_as_bytes(file_path))
-		else:
-			image.load(file_path)
-		var image_texture : ImageTexture = ImageTexture.create_from_image(image)
-		if image_texture:
-			texture.set_texture(image_texture)
-		super.set_parameter("image", file_path)
-		mm_deps.dependency_update("o%d_tex" % get_instance_id(), texture)
+	var path : String = get_parameter("image")
+	if filetime != get_filetime(path):
+		load_image(path)
 
 func _serialize(data: Dictionary) -> Dictionary:
 	return data

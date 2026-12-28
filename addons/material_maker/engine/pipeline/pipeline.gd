@@ -85,6 +85,28 @@ var time_current_time : int = 0
 
 var output_parameters : Dictionary
 
+var _shader_mutex := Mutex.new()
+var _shader : RID
+
+func _notification(what : int) -> void:
+	if what == NOTIFICATION_PREDELETE and _shader.is_valid() and is_instance_valid(mm_renderer):
+		mm_renderer.retire_rid(_shader)
+
+func replace_shader(replacement : RID) -> bool:
+	_shader_mutex.lock()
+	var previous := _shader
+	_shader = replacement
+	_shader_mutex.unlock()
+	mm_renderer.retire_rid(previous)
+	return replacement.is_valid()
+
+# Take the snapshot on the worker. The previous handle cannot be freed during this job.
+func current_shader() -> RID:
+	_shader_mutex.lock()
+	var shader := _shader
+	_shader_mutex.unlock()
+	return shader
+
 func time(desc : String = ""):
 	return
 	if time_current_desc != "":
@@ -106,6 +128,9 @@ func do_compile_shader(rd : RenderingDevice, shader_text : Dictionary, replaces 
 	for k in shader_text.keys():
 		src["source_"+k] = mm_preprocessor.preprocess(shader_text[k], replaces)
 	var spirv : RDShaderSPIRV = rd.shader_compile_spirv_from_source(src)
+	if spirv == null:
+		push_error("Cannot compile shader source.")
+		return RID()
 	var shader : RID = RID()
 	for k in shader_text.keys():
 		var error : String = spirv["compile_error_"+k]
@@ -437,8 +462,9 @@ func get_texture_uniforms(rd : RenderingDevice, shader : RID, rids : RIDs) -> RI
 		var tex : RID
 		if input_textures[i].texture:
 			tex = input_textures[i].texture.get_texture_rid(rd)
-		if ! tex.is_valid():
-			print("Invalid texture "+str(tex))
+		if not tex.is_valid():
+			push_error("Cannot read input texture: " + input_textures[i].name)
+			return RID()
 		var sampler_uniform : RDUniform = RDUniform.new()
 		sampler_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 		sampler_uniform.binding = i

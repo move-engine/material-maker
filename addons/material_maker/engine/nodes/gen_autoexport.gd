@@ -39,7 +39,7 @@ func on_buffer_updated():
 	timer = get_tree().create_timer(0.25)
 	timer.timeout.connect(export)
 
-func export():
+func export() -> void:
 	var file_name : String = get_parameter("filename")
 	var graph_node : MMGenBase = self
 	while graph_node.get_parent() is MMGenBase:
@@ -47,4 +47,4 @@ func export():
 	if graph_node and graph_node.has_meta("file_path"):
 		var project_file_path : String = graph_node.get_meta("file_path")
 		file_name = project_file_path.get_base_dir().path_join(file_name)
-	texture.save_to_file(file_name)
+	mm_renderer.save_auto_export(texture, file_name)
